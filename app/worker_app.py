@@ -1,0 +1,303 @@
+import base64
+import json
+import os
+import uuid
+from pathlib import Path
+from typing import List
+
+import requests
+from celery import Celery
+from celery.utils.log import get_task_logger
+from pdf2image import convert_from_path
+from sqlmodel import select
+
+from config import settings
+from db import Session, engine
+from models import Job, JobStatus, Slide, SlideStatus
+from utils import append_log, run_command
+
+celery = Celery(
+    "ppt_ocr",
+    broker=settings.redis_url,
+    backend=settings.redis_url,
+)
+
+celery.conf.update(
+    task_track_started=True,
+    worker_prefetch_multiplier=1,
+    task_acks_late=True,
+    broker_transport_options={"visibility_timeout": 60 * 60 * 6},  # 6h
+)
+
+logger = get_task_logger(__name__)
+
+
+def _update_job_stats(session: Session, job: Job) -> None:
+    total = (
+        session.exec(select(Slide).where(Slide.job_id == job.id)).all()
+    )
+    completed = [s for s in total if s.status == SlideStatus.success]
+    failed = [s for s in total if s.status == SlideStatus.failed]
+
+    job.total_pages = len(total)
+    job.completed_pages = len(completed)
+    job.failed_pages = len(failed)
+
+    if job.failed_pages == 0 and job.completed_pages == job.total_pages and job.total_pages > 0:
+        job.status = JobStatus.success
+    elif job.completed_pages > 0 and (job.failed_pages > 0):
+        job.status = JobStatus.partial
+    elif job.failed_pages == job.total_pages and job.total_pages > 0:
+        job.status = JobStatus.failed
+    else:
+        job.status = JobStatus.running
+
+
+def _assemble_md(job: Job, session: Session) -> None:
+    slides = session.exec(
+        select(Slide).where(Slide.job_id == job.id).order_by(Slide.page_number)
+    ).all()
+    lines = [f"# OCR Result for {job.filename}", f"- 文件MD5: `{job.md5}`", f"- 总页数: {job.total_pages}", ""]
+
+    payload = {
+        "job_id": job.id,
+        "filename": job.filename,
+        "md5": job.md5,
+        "total_pages": job.total_pages,
+        "slides": [],
+    }
+
+    for slide in slides:
+        lines.append(f"## Slide {slide.page_number}")
+        if slide.md_text:
+            lines.append(slide.md_text.strip())
+        else:
+            lines.append("*(未识别内容)*")
+        lines.append("")
+        payload["slides"].append(
+            {
+                "page": slide.page_number,
+                "status": slide.status.value,
+                "text": slide.md_text,
+                "error": slide.error,
+            }
+        )
+
+    result_dir = Path(settings.data_root / "results")
+    result_md = result_dir / f"{job.id}.md"
+    result_json = result_dir / f"{job.id}.json"
+
+    result_md.write_text("\n".join(lines), encoding="utf-8")
+    result_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    job.result_md_path = str(result_md)
+    job.result_json_path = str(result_json)
+
+
+@celery.task(bind=True, max_retries=1, default_retry_delay=10)
+def convert_ppt(self, job_id: str):
+    with Session(engine) as session:
+        job = session.get(Job, job_id)
+        if not job:
+            logger.error("Job %s not found", job_id)
+            return
+        try:
+            job.status = JobStatus.converting
+            session.add(job)
+            session.commit()
+            session.refresh(job)
+            if not job.upload_path:
+                raise RuntimeError("缺少上传文件路径")
+            upload_path = Path(job.upload_path)
+            if not upload_path.exists():
+                raise RuntimeError(f"上传文件不存在: {upload_path}")
+
+            append_log(job.id, f"开始转换 PPT 为 PDF: {upload_path.name}", settings.data_root)
+
+            pdf_dir = Path(settings.data_root / "pdfs" / job.id)
+            slides_dir = Path(settings.data_root / "slides" / job.id)
+            pdf_dir.mkdir(parents=True, exist_ok=True)
+            slides_dir.mkdir(parents=True, exist_ok=True)
+
+            # PPT/PPTX -> PDF
+            pdf_path = pdf_dir / f"{upload_path.stem}.pdf"
+            code, out, err = run_command(
+                [
+                    "soffice",
+                    "--headless",
+                    "--nologo",
+                    "--nodefault",
+                    "--nolockcheck",
+                    "--norestore",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    str(pdf_dir),
+                    str(upload_path),
+                ],
+                timeout=30 * 60,
+            )
+            if code != 0 or not pdf_path.exists():
+                append_log(job.id, f"soffice 转换失败: {err or out}", settings.data_root)
+                job.status = JobStatus.failed
+                job.error = f"转换PDF失败: {err or out}"
+                session.add(job)
+                session.commit()
+                return
+
+            job.pdf_path = str(pdf_path)
+            session.add(job)
+            session.commit()
+
+            # PDF -> PNG (逐页路径)
+            images: List[Path] = convert_from_path(
+                str(pdf_path),
+                dpi=200,
+                fmt="png",
+                output_folder=str(slides_dir),
+                output_file="slide",
+                paths_only=True,
+                thread_count=2,
+            )
+            images = sorted([Path(p) for p in images], key=lambda p: p.name)
+            if not images:
+                append_log(job.id, "PDF 转 PNG 得到 0 页", settings.data_root)
+                job.status = JobStatus.failed
+                job.error = "PDF 转 PNG 得到 0 页"
+                session.add(job)
+                session.commit()
+                return
+            append_log(job.id, f"PDF 转 PNG 完成，生成 {len(images)} 张", settings.data_root)
+
+            # 新建 Slide 记录并派发 OCR
+            for idx, image in enumerate(images, start=1):
+                slide = Slide(
+                    job_id=job.id,
+                    page_number=idx,
+                    image_path=str(image),
+                    status=SlideStatus.pending,
+                )
+                session.add(slide)
+            session.commit()
+
+            job.status = JobStatus.running
+            session.add(job)
+            session.commit()
+            append_log(job.id, f"转换完成，共 {len(images)} 页，开始入队 OCR", settings.data_root)
+
+            for slide in session.exec(
+                select(Slide).where(Slide.job_id == job.id, Slide.status == SlideStatus.pending)
+            ):
+                ocr_slide.delay(slide.id)
+
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("convert_ppt failed for job %s", job_id)
+            try:
+                job.status = JobStatus.failed
+                job.error = str(exc)
+                session.add(job)
+                session.commit()
+                append_log(job.id, f"转换阶段异常: {exc}", settings.data_root)
+            finally:
+                raise self.retry(exc=exc)
+
+
+@celery.task(bind=True, max_retries=2, default_retry_delay=20)
+def ocr_slide(self, slide_id: int):
+    with Session(engine) as session:
+        slide = session.get(Slide, slide_id)
+        if not slide:
+            logger.error("Slide %s not found", slide_id)
+            return
+        job = session.get(Job, slide.job_id)
+        if not job:
+            logger.error("Job missing for slide %s", slide_id)
+            return
+
+        slide.status = SlideStatus.running
+        session.add(slide)
+        session.commit()
+
+        prompt = (
+            f"{slide.image_path}\n"
+            "请将图片内容提取为 Markdown，保留中文原文、标题、列表、表格布局；"
+            "不要编造内容，保持顺序。"
+        )
+        append_log(job.id, f"OCR 开始: 第 {slide.page_number} 页", settings.data_root)
+        # 使用 Ollama HTTP API，直接传递图片 base64，避免容器缺少二进制
+        with open(slide.image_path, "rb") as fp:
+            img_b64 = base64.b64encode(fp.read()).decode("ascii")
+        payload = {
+            "model": settings.ocr_model,
+            "prompt": "请将图片内容提取为 Markdown，保持中文、标题、表格、列表结构，不要编造。",
+            "images": [img_b64],
+            "stream": False,
+        }
+
+        try:
+            resp = requests.post(
+                f"{settings.ollama_host}/api/generate",
+                json=payload,
+                timeout=(10, settings.ocr_timeout),
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"Ollama 请求失败: {resp.status_code} {resp.text}")
+            data = resp.json()
+            slide.md_text = (data.get("response") or "").strip()
+            slide.status = SlideStatus.success
+            slide.error = None
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("OCR failed slide %s", slide_id)
+            append_log(job.id, f"OCR 失败: 第 {slide.page_number} 页, 原因: {exc}", settings.data_root)
+            slide.status = SlideStatus.failed
+            slide.error = str(exc)
+            session.add(slide)
+            session.commit()
+            if self.request.retries < self.max_retries:
+                raise self.retry(exc=exc)
+        else:
+            session.add(slide)
+            session.commit()
+            append_log(job.id, f"OCR 完成: 第 {slide.page_number} 页", settings.data_root)
+
+        # 汇总更新
+        job = session.get(Job, slide.job_id)
+        _update_job_stats(session, job)
+        if job.status in {JobStatus.success, JobStatus.partial, JobStatus.failed}:
+            _assemble_md(job, session)
+            append_log(job.id, f"汇总完成，状态: {job.status.value}", settings.data_root)
+        session.add(job)
+        session.commit()
+
+
+def reset_stale_to_pending() -> None:
+    """在启动时重置运行中的任务到待处理，并为已有的切片重新入队 OCR。"""
+    with Session(engine) as session:
+        dirty = False
+        for slide in session.exec(select(Slide).where(Slide.status == SlideStatus.running)):
+            slide.status = SlideStatus.pending
+            dirty = True
+            session.add(slide)
+        for job in session.exec(select(Job).where(Job.status.in_([JobStatus.running, JobStatus.converting]))):
+            job.status = JobStatus.pending
+            job.error = "检测到重启，重置为待处理"
+            dirty = True
+            session.add(job)
+        if dirty:
+            session.commit()
+
+        # 对已有切片但处于待处理的任务重入队（如重启后）
+        jobs = session.exec(select(Job)).all()
+        for job in jobs:
+            pending_slides = session.exec(
+                select(Slide).where(Slide.job_id == job.id, Slide.status == SlideStatus.pending)
+            ).all()
+            if not pending_slides:
+                continue
+            if job.pdf_path:
+                job.status = JobStatus.running
+                session.add(job)
+                session.commit()
+                append_log(job.id, f"重启后重新入队 OCR，剩余 {len(pending_slides)} 页", settings.data_root)
+                for slide in pending_slides:
+                    ocr_slide.delay(slide.id)

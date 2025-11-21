@@ -1,0 +1,51 @@
+version: "3.9"
+
+services:
+  api:
+    build: .
+    container_name: ppt-ocr-api
+    restart: unless-stopped
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - OLLAMA_HOST=http://host.docker.internal:11434
+      - DATA_ROOT=/data
+      - OCR_MODEL=deepseek-ocr
+      - OCR_TIMEOUT=300
+      - OCR_MAX_RETRIES=2
+    volumes:
+      - data:/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      - redis
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  worker:
+    build: .
+    container_name: ppt-ocr-worker
+    restart: unless-stopped
+    command: celery -A worker_app.celery worker --loglevel=INFO --concurrency=1 --prefetch-multiplier=1
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - OLLAMA_HOST=http://host.docker.internal:11434
+      - DATA_ROOT=/data
+      - OCR_MODEL=deepseek-ocr
+      - OCR_TIMEOUT=300
+      - OCR_MAX_RETRIES=2
+    volumes:
+      - data:/data
+    depends_on:
+      - redis
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  redis:
+    image: redis:7-alpine
+    container_name: ppt-ocr-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+volumes:
+  data:

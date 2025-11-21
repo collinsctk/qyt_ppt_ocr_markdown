@@ -1,0 +1,24 @@
+import os
+from pathlib import Path
+
+
+class Settings:
+    """简单配置收口，方便通过环境变量覆盖。"""
+
+    data_root: Path = Path(os.getenv("DATA_ROOT", "/data"))
+    redis_url: str = os.getenv("REDIS_URL", "redis://redis:6379/0")
+    ollama_host: str = os.getenv("OLLAMA_HOST", "http://host.docker.internal:11434")
+    ocr_model: str = os.getenv("OCR_MODEL", "deepseek-ocr")
+    ocr_timeout: int = int(os.getenv("OCR_TIMEOUT", "300"))
+    max_retries: int = int(os.getenv("OCR_MAX_RETRIES", "2"))
+    log_level: str = os.getenv("LOG_LEVEL", "INFO")
+
+    def __post_init__(self):
+        self.data_root.mkdir(parents=True, exist_ok=True)
+
+
+settings = Settings()
+
+# 确保必要目录存在
+for sub in ["uploads", "pdfs", "slides", "results", "logs"]:
+    Path(settings.data_root / sub).mkdir(parents=True, exist_ok=True)
