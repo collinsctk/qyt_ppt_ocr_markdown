@@ -9,9 +9,9 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - OLLAMA_HOST=http://host.docker.internal:11434
       - DATA_ROOT=/data
-      - OCR_MODEL=deepseek-ocr
-      - OCR_TIMEOUT=300
-      - OCR_MAX_RETRIES=2
+      - OCR_MODEL=${OCR_MODEL:-qwen3-vl:30b}
+      - OCR_TIMEOUT=600
+      - OCR_MAX_RETRIES=3
     volumes:
       - data:/data
     ports:
@@ -30,8 +30,8 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - OLLAMA_HOST=http://host.docker.internal:11434
       - DATA_ROOT=/data
-      - OCR_MODEL=deepseek-ocr
-      - OCR_TIMEOUT=300
+      - OCR_MODEL=${OCR_MODEL:-qwen3-vl:30b}
+      - OCR_TIMEOUT=600
       - OCR_MAX_RETRIES=2
     volumes:
       - data:/data

@@ -115,6 +115,19 @@
       padding: 8px 12px;
       cursor: pointer;
     }
+    .pill-btn {
+      padding: 6px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.05);
+      color: var(--text);
+      cursor: pointer;
+      font-size: 12px;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .pill-btn:hover { background: rgba(255,255,255,0.08); }
+    .pill-btn.danger { color: var(--danger); border-color: rgba(244,63,94,0.35); }
+    .pill-btn.accent { color: var(--accent); border-color: rgba(34,211,238,0.45); }
     table {
       width: 100%;
       border-collapse: collapse;
@@ -139,6 +152,8 @@
     }
     .status.pending { background: rgba(148, 163, 184, 0.15); color: var(--muted); }
     .status.converting, .status.running { background: rgba(34, 211, 238, 0.15); color: var(--accent); }
+    .status.paused { background: rgba(234, 179, 8, 0.15); color: var(--warn); }
+    .status.stopped { background: rgba(244, 63, 94, 0.15); color: var(--danger); }
     .status.success { background: rgba(34, 197, 94, 0.15); color: var(--success); }
     .status.partial { background: rgba(234, 179, 8, 0.15); color: var(--warn); }
     .status.failed { background: rgba(244, 63, 94, 0.15); color: var(--danger); }
@@ -178,6 +193,15 @@
   </header>
 
   <main>
+    <section class="card" style="display:flex;flex-direction:column;gap:12px;">
+      <div class="small">全局设置</div>
+      <div class="small">当前模型：<span id="current-model">-</span></div>
+      <label class="small" for="prompt-text">提示词（保存后应用于新任务）</label>
+      <textarea id="prompt-text" style="min-height:90px;resize:vertical;padding:8px;border-radius:8px;border:1px solid var(--border);font-size:13px;"></textarea>
+      <div>
+        <button class="upload-btn" id="prompt-save">保存提示词</button>
+      </div>
+    </section>
     <section class="card">
       <div class="upload-area" id="drop">
         <div>
@@ -214,7 +238,7 @@
         </div>
         <button class="refresh" id="clear-log">清空</button>
       </div>
-      <pre id="log-box" style="margin-top:10px;max-height:320px;overflow:auto;background:rgba(15,23,42,0.35);border:1px solid var(--border);border-radius:10px;padding:12px;font-size:13px;white-space:pre-wrap;"></pre>
+      <pre id="log-box" style="margin-top:10px;max-height:200px;overflow:auto;background:rgba(15,23,42,0.35);border:1px solid var(--border);border-radius:10px;padding:12px;font-size:13px;white-space:pre-wrap;line-height:1.3;"></pre>
     </section>
   </main>
 
@@ -227,6 +251,9 @@
     const logBox = document.getElementById('log-box');
     const logTitle = document.getElementById('log-title');
     const clearLogBtn = document.getElementById('clear-log');
+    const modelSpan = document.getElementById('current-model');
+    const promptTextarea = document.getElementById('prompt-text');
+    const promptSaveBtn = document.getElementById('prompt-save');
     let logSource = null;
     let currentLogJob = null;
 
@@ -246,6 +273,17 @@
 
     refreshBtn.onclick = loadJobs;
     clearLogBtn.onclick = () => { logBox.textContent = ''; };
+    promptSaveBtn.onclick = async () => {
+      try {
+        const text = promptTextarea.value.trim();
+        if (!text) return alert('提示词不能为空');
+        const res = await fetch('/api/prompt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: text }) });
+        if (!res.ok) throw new Error(await res.text());
+        alert('已保存提示词');
+      } catch (err) {
+        alert('保存失败: ' + err);
+      }
+    };
 
     async function handleFiles(fileList) {
       if (!fileList || fileList.length === 0) return;
@@ -277,6 +315,17 @@
       jobsBody.innerHTML = '';
       items.forEach(item => {
         const tr = document.createElement('tr');
+        const actions = [];
+        actions.push(`<a class="link-btn" href="/api/result/${item.id}/md" target="_blank">MD</a>`);
+        actions.push(`<a class="link-btn" href="javascript:void(0)" data-log="${item.id}">日志</a>`);
+        if (['running','pending','converting'].includes(item.status)) {
+          actions.push(`<button class="pill-btn" data-pause="${item.id}">暂停</button>`);
+          actions.push(`<button class="pill-btn danger" data-stop="${item.id}">停止</button>`);
+        } else if (item.status === 'paused') {
+          actions.push(`<button class="pill-btn accent" data-resume="${item.id}">恢复</button>`);
+          actions.push(`<button class="pill-btn danger" data-stop="${item.id}">停止</button>`);
+        }
+        actions.push(`<button class="pill-btn danger" data-delete="${item.id}">删除</button>`);
         tr.innerHTML = `
           <td>${item.filename}</td>
           <td><span class="status ${item.status}">${item.status}</span></td>
@@ -285,10 +334,7 @@
             <div class="small">${item.completed_pages}/${item.total_pages || '-'} 完成，失败 ${item.failed_pages}</div>
           </td>
           <td class="small">${item.md5}</td>
-          <td style="display:flex;gap:10px;align-items:center;">
-            <a class="link-btn" href="/api/result/${item.id}/md" target="_blank">MD</a>
-            <a class="link-btn" href="javascript:void(0)" data-log="${item.id}">日志</a>
-          </td>
+          <td style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${actions.join('')}</td>
         `;
         jobsBody.appendChild(tr);
       });
@@ -296,6 +342,10 @@
       document.querySelectorAll('[data-log]').forEach(el => {
         el.onclick = () => startLogStream(el.dataset.log, items.find(it => it.id === el.dataset.log));
       });
+      document.querySelectorAll('[data-pause]').forEach(el => el.onclick = () => jobAction(el.dataset.pause, 'pause'));
+      document.querySelectorAll('[data-resume]').forEach(el => el.onclick = () => jobAction(el.dataset.resume, 'resume'));
+      document.querySelectorAll('[data-stop]').forEach(el => el.onclick = () => jobAction(el.dataset.stop, 'stop'));
+      document.querySelectorAll('[data-delete]').forEach(el => el.onclick = () => jobAction(el.dataset.delete, 'delete'));
     }
 
     async function pingJobs(jobIds) {
@@ -315,6 +365,14 @@
     }
 
     loadJobs();
+    loadConfig();
+
+    async function loadConfig() {
+      const res = await fetch('/api/config');
+      const data = await res.json();
+      modelSpan.textContent = data.model || '-';
+      promptTextarea.value = data.prompt || '';
+    }
 
     function startLogStream(jobId, jobObj) {
       if (logSource) {
@@ -325,13 +383,29 @@
       logBox.textContent = '';
       logSource = new EventSource(`/api/logs/${jobId}`);
       logSource.onmessage = (e) => {
-        logBox.textContent += e.data + '\\n';
+        // 展开后端转义的换行符/回车，确保不显示字面量 "\n"
+        const line = (e.data || '').replace(/\\\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '');
+        logBox.textContent += line + '\n';
         logBox.scrollTop = logBox.scrollHeight;
       };
       logSource.onerror = () => {
         logBox.textContent += '[SSE 断开或未找到日志]\\n';
-        logSource.close();
+        // 简单重试
+        setTimeout(() => startLogStream(jobId, jobObj), 1500);
       };
+    }
+
+    async function jobAction(jobId, action) {
+      if (action === 'delete' && !confirm('确认删除该任务及相关文件？')) return;
+      const method = action === 'delete' ? 'DELETE' : 'POST';
+      const url = action === 'delete' ? `/api/job/${jobId}` : `/api/job/${jobId}/${action}`;
+      try {
+        const res = await fetch(url, { method });
+        if (!res.ok) throw new Error(await res.text());
+        loadJobs();
+      } catch (err) {
+        alert(`操作失败: ${err}`);
+      }
     }
   </script>
 </body>

@@ -8,6 +8,8 @@ class JobStatus(str, enum.Enum):
     pending = "pending"
     converting = "converting"
     running = "running"
+    paused = "paused"
+    stopped = "stopped"
     success = "success"
     partial = "partial"
     failed = "failed"

@@ -8,9 +8,11 @@ class Settings:
     data_root: Path = Path(os.getenv("DATA_ROOT", "/data"))
     redis_url: str = os.getenv("REDIS_URL", "redis://redis:6379/0")
     ollama_host: str = os.getenv("OLLAMA_HOST", "http://host.docker.internal:11434")
-    ocr_model: str = os.getenv("OCR_MODEL", "deepseek-ocr")
-    ocr_timeout: int = int(os.getenv("OCR_TIMEOUT", "300"))
-    max_retries: int = int(os.getenv("OCR_MAX_RETRIES", "2"))
+    ollama_api_base: str = os.getenv("OLLAMA_API_BASE", "http://host.docker.internal:11434/v1")
+    ocr_model: str = os.getenv("OCR_MODEL", "qwen3-vl:8b")
+    ocr_prompt: str = os.getenv("OCR_PROMPT", "请识别图片中的所有文字，并保留标题和表格为 Markdown 格式输出。")
+    ocr_timeout: int = int(os.getenv("OCR_TIMEOUT", "600"))
+    max_retries: int = int(os.getenv("OCR_MAX_RETRIES", "3"))
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
 
     def __post_init__(self):
