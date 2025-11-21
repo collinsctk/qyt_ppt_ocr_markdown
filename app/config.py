@@ -10,7 +10,10 @@ class Settings:
     ollama_host: str = os.getenv("OLLAMA_HOST", "http://host.docker.internal:11434")
     ollama_api_base: str = os.getenv("OLLAMA_API_BASE", "http://host.docker.internal:11434/v1")
     ocr_model: str = os.getenv("OCR_MODEL", "qwen3-vl:8b")
-    ocr_prompt: str = os.getenv("OCR_PROMPT", "请识别图片中的所有文字，并保留标题和表格为 Markdown 格式输出。")
+    ocr_prompt: str = os.getenv(
+        "OCR_PROMPT",
+        "请识别图片中的所有文字，输出为Markdown格式\n严重注意: 只输出识别到的原始文字, 不要加入任何内容!\n严重注意: 只输出识别到的原始文字, 不要加入任何内容!\n严重注意: 只输出识别到的原始文字, 不要加入任何内容!",
+    )
     ocr_timeout: int = int(os.getenv("OCR_TIMEOUT", "600"))
     max_retries: int = int(os.getenv("OCR_MAX_RETRIES", "3"))
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
