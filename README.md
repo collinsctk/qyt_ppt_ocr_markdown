@@ -3,69 +3,102 @@
 作者：乾颐堂（现任明教教主）
 
 ## 项目简介
-一个面向大批量 PPT/PPTX 的 OCR 服务，按页拆分、持久化进度、可断点恢复。核心特性：
-- 上传 PPT/PPTX，自动转换为 PDF 再拆页 PNG，逐页调用 Ollama 模型（默认 `qwen3-vl` 或深度模型）输出 Markdown。
-- 状态持久化 SQLite，重启后自动恢复 pending 任务；每页完成即更新汇总 MD/JSON，可随时下载。
-- 控制面板：暂停、恢复、停止（标记剩余页失败）、删除（清理 DB 与文件）；SSE 实时日志。
-- 保守并发（默认 1），适合 500+ 页长文档，最大化稳定性。
+一个面向大批量 PPT/PPTX 的 OCR 服务，专为 **DeepSeek-OCR (vLLM)** 优化。
+- 核心特性：上传 PPT/PPTX -> 自动转 PDF -> 拆页 -> 智能压缩(防OOM) -> 调用本地 vLLM DeepSeek-OCR 模型 -> 输出 Markdown。
+- 支持长文档（500+页），具备断点续传、失败重试、实时日志监控等生产级功能。
 
 ## 目录结构
-- `app/`：FastAPI + Celery 代码
-  - `main.py`：HTTP API、前端页面、SSE 日志
-  - `worker_app.py`：转换与 OCR 任务
-  - `models.py`：SQLModel 定义
-  - `utils.py`：MD5、日志、提示词管理
-  - `templates/index.html`：前端单页
-- `Dockerfile`：包含 LibreOffice、poppler、Noto CJK 字体
-- `docker-compose.yml`：API + Worker + Redis，引用 `.env`
-- `data` 卷：上传/中间/结果/日志/SQLite 数据库存放
+- `app/`：FastAPI + Celery 核心代码
+- `Dockerfile`：集成 LibreOffice、Poppler 等转换工具
+- `docker-compose.yml`：服务编排（API + Worker + Redis）
+- `.env`：环境配置（指定 vLLM 地址）
 
-## 快速启动
-1. 准备 `.env`（已提供示例）：
-   ```
-   REDIS_URL=redis://redis:6379/0
-   OLLAMA_HOST=http://host.docker.internal:11434
-   DATA_ROOT=/data
-   OCR_MODEL=qwen3-vl:30b
-   OCR_TIMEOUT=600
-   OCR_MAX_RETRIES=3
-   OCR_PROMPT="请识别图片中的所有文字，输出为Markdown格式\n严重注意: 只输出识别到的原始文字, 不要加入任何内容!"
-   ```
-   - `OLLAMA_HOST` 指向宿主 Ollama 服务；需确保模型已拉取。
-   - 可在运行时修改 `/data/config/prompt.txt` 覆盖提示词。
-2. 构建并启动：
-   ```bash
-   docker compose down
-   docker compose up -d --build
-   ```
-3. 访问 `http://localhost:8000`：
-   - 拖拽/多选上传 PPT/PPTX。
-   - 查看进度、下载 MD、查看实时日志。
-   - 使用“暂停/恢复/停止/删除”管理任务。
+## 部署指南
 
-## 工作流
-1. 上传：流式计算 MD5，命中缓存直接复用；否则写入 `/data/uploads/<job>/...`
-2. 转换：LibreOffice 转 PDF；pdf2image 拆页 PNG -> `/data/slides/<job>/`
-3. 入队：为每页创建 Slide 记录并投递 Celery 队列
-4. OCR：调用 Ollama `generate`（温度 0），失败重试 3 次；兜底 `/api/generate`
-5. 汇总：每页完成即重写 `/data/results/<job>.md` 和 `<job>.json`
+### 前置条件
+1.  **NVIDIA GPU**：显存需覆盖模型需求（建议 24GB+，如 4090）。
+2.  **Docker & Docker Compose**：已安装。
+3.  **vLLM 环境**：宿主机需预先下载好 DeepSeek-OCR 模型权重。
 
-## 常用变量与调优
-- `OCR_MODEL`：可换成宿主已拉取的多模态模型（如 `deepseek-ocr`）
-- `OCR_TIMEOUT`：长页或慢 GPU 可调大
-- `OCR_MAX_RETRIES`：允许的重试次数
-- Worker 并发：`docker-compose.yml` 中 Celery `--concurrency`，默认 1 保守
+### 第一步：启动 vLLM 服务 (宿主机)
+建议在宿主机直接运行 vLLM 以获得最佳性能和硬件兼容性。请确保已安装 `vllm` 库。
 
-## 任务控制
-- 暂停：保持状态不再调度
-- 恢复：将 running 切片重置为 pending 并重新入队
-- 停止：将未完成页标记失败，终止任务
-- 删除：清理 DB 记录与 uploads/pdfs/slides/results/logs 文件
+```bash
+# 假设模型路径位于 /data/huggingface/models/DeepSeek/DeepSeek-OCR
+vllm serve /data/huggingface/models/DeepSeek/DeepSeek-OCR \
+  --served-model-name deepseek_ocr \
+  --host 0.0.0.0 \
+  --port 9090 \
+  --logits-processors vllm.model_executor.models.deepseek_ocr:NGramPerReqLogitsProcessor \
+  --no-enable-prefix-caching \
+  --mm-processor-cache-gb 0 \
+  --trust-remote-code \
+  --dtype bfloat16 \
+  --max-model-len 8192
+```
 
-## 日志与故障排查
-- 每个任务日志：`/data/logs/<job_id>.log`（前端“日志”按钮 SSE 实时查看）
-- 若 OCR 超时/连接失败，日志内会记录原因；自动重试未果会标记失败
-- 如无法访问 Ollama：检查宿主 11434 端口、防火墙、`OLLAMA_HOST`
+*等待 vLLM 启动完毕，显示 `Uvicorn running on http://0.0.0.0:9090` 后再进行下一步。*
 
-## 版权与署名
-作者：乾颐堂，现任明教教主。项目旨在提供稳定、高质量的 PPT OCR 到 Markdown 的一站式方案。***
+### 第二步：配置环境变量
+创建或修改 `.env` 文件，指向宿主机的 vLLM 服务：
+
+```ini
+REDIS_URL=redis://redis:6379/0
+DATA_ROOT=/data
+
+# OCR 后端配置 (适配 vLLM)
+# host.docker.internal 用于容器访问宿主机端口
+OCR_API_BASE=http://host.docker.internal:9090/v1
+OCR_API_KEY=EMPTY
+OCR_MODEL=deepseek_ocr
+OCR_PROMPT="<|grounding|>Convert the document to markdown."
+
+# 任务参数
+OCR_TIMEOUT=600
+OCR_MAX_RETRIES=3
+```
+
+### 第三步：启动应用服务
+```bash
+# 构建并后台启动
+docker compose down
+docker compose up -d --build
+```
+
+访问 `http://localhost:8000` 即可开始使用。
+
+## 功能特性
+*   **DeepSeek-OCR 深度适配**：支持 NGram 去重参数、Base64 图片编码，精准识别幻灯片内容。
+*   **智能显存保护**：Worker 会自动将超大图片压缩至 2048px 以内，防止大图导致 vLLM 显存溢出 (OOM)。
+*   **断点恢复**：任务中断或服务重启后，可点击“恢复”按钮继续处理未完成的页面。
+*   **实时日志**：前端通过 SSE 实时推送任务进度和 OCR 模型返回片段，方便调试。
+
+## 常见问题
+1.  **vLLM 启动失败**：检查 CUDA 驱动版本是否满足 vLLM 要求，或尝试降级 vLLM 版本。
+2.  **Worker 报错 Connection Refused**：确认 `.env` 中的 `OCR_API_BASE` 是否正确，以及宿主机防火墙是否放行 9090 端口。
+3.  **OOM (Out of Memory)**：
+    *   检查是否开启了图片压缩（代码已默认开启）。
+    *   尝试降低 vLLM 的 `gpu_memory_utilization` 或减少 Celery 并发数。
+
+## 许可证
+MIT License
+
+Copyright (c) 2025 乾颐堂
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
