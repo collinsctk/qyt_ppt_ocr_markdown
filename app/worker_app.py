@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import json
 import os
@@ -9,7 +8,7 @@ from typing import List
 import requests
 from celery import Celery
 from celery.utils.log import get_task_logger
-from openai import AsyncOpenAI
+from ollama import Client
 from pdf2image import convert_from_path
 from sqlmodel import select
 
@@ -32,10 +31,7 @@ celery.conf.update(
 )
 
 logger = get_task_logger(__name__)
-async_client = AsyncOpenAI(
-    base_url=settings.ollama_api_base,
-    api_key=os.getenv("OLLAMA_API_KEY", "ollama"),
-)
+client = Client(host=settings.ollama_host)
 
 
 def _update_job_stats(session: Session, job: Job) -> None:
@@ -247,31 +243,16 @@ def ocr_slide(self, slide_id: int):
 
         prompt = get_prompt_text(settings.data_root, settings.ocr_prompt)
         append_log(job.id, f"OCR 开始: 第 {slide.page_number} 页", settings.data_root)
-        with open(slide.image_path, "rb") as fp:
-            img_b64 = base64.b64encode(fp.read()).decode("ascii")
 
         try:
-            async def _call():
-                return await async_client.chat.completions.create(
-                    model=settings.ocr_model,
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": prompt},
-                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
-                            ],
-                        }
-                    ],
-                    max_tokens=1600,
-                    temperature=0,
-                    stream=False,
-                    timeout=settings.ocr_timeout + 120,
-                )
-
-            resp = asyncio.run(_call())
-            msg = resp.choices[0].message
-            content = (msg.content or "") or (getattr(msg, "reasoning", None) or "")
+            resp = client.generate(
+                model=settings.ocr_model,
+                prompt=prompt,
+                images=[slide.image_path],
+                stream=False,
+                options={"temperature": 0, "num_predict": 4096},
+            )
+            content = (resp.get("response") or resp.get("message") or "").strip()
             def _looks_like_md(txt: str) -> bool:
                 """粗略判断是否像 Markdown，避免模型返回长篇“思考过程”."""
                 t = txt.lstrip()
@@ -289,6 +270,8 @@ def ocr_slide(self, slide_id: int):
                 or len(content.strip()) < 12
             )
             if bad_content:
+                with open(slide.image_path, "rb") as fp:
+                    img_b64 = base64.b64encode(fp.read()).decode("ascii")
                 fb_payload = {
                     "model": settings.ocr_model,
                     "prompt": prompt,
