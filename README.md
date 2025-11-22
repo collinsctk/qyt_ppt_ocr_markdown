@@ -1,17 +1,25 @@
-# PPT OCR to Markdown 服务
+# 乾颐堂 PPT 综合处理系统（PPT OCR + 高清水印 PDF）
 
 作者：乾颐堂（现任明教教主）
 
 ## 项目简介
-一个面向大批量 PPT/PPTX 的 OCR 服务，专为 **DeepSeek-OCR (vLLM)** 优化。
-- 核心特性：上传 PPT/PPTX -> 自动转 PDF -> 拆页 -> 智能压缩(防OOM) -> 调用本地 vLLM DeepSeek-OCR 模型 -> 输出 Markdown。
-- 支持长文档（500+页），具备断点续传、失败重试、实时日志监控等生产级功能。
+一个面向大批量 PPT/PPTX 的综合处理服务，专为 **DeepSeek-OCR (vLLM)** 优化，支持 **双通道并行**：
+- 上传 PPT/PPTX → 自动转 PDF → 拆页 PNG（默认 300 DPI，可调） → 两条链路并行：
+  - **OCR**：调用本地 vLLM DeepSeek-OCR 模型输出 Markdown。
+  - **水印 PDF**：对切片批量叠加高清交错水印，图片合成 PDF，不可复制文字，默认水印文案“乾颐堂 · 现任明教教主”（可通过 `.env`/前端修改）。
+- 支持长文档（500+页），断点续传、失败重试、实时日志、状态芯片/双进度条可视化。
 
 ## 目录结构
 - `app/`：FastAPI + Celery 核心代码
+  - `main.py`：API、前端模板、SSE 日志
+  - `worker_app.py`：转换、OCR、水印任务
+  - `models.py` / `db.py`：SQLModel + SQLite
+  - `utils.py`：MD5、日志、提示词、水印绘制
+  - `templates/index.html`：前端单页
 - `Dockerfile`：集成 LibreOffice、Poppler 等转换工具
 - `docker-compose.yml`：服务编排（API + Worker + Redis）
 - `.env`：环境配置（指定 vLLM 地址）
+- `data`：uploads/pdfs/slides/results/logs/app.db；`fonts/`：自带字体挂载点（保持 PPT 原字体/水印字体）
 
 ## 部署指南
 
@@ -56,6 +64,11 @@ OCR_PROMPT="<|grounding|>Convert the document to markdown."
 # 任务参数
 OCR_TIMEOUT=600
 OCR_MAX_RETRIES=3
+
+# 水印参数（默认文案，可改）
+WATERMARK_TEXT="乾颐堂 · 现任明教教主"
+# 可选：WATERMARK_FONT=msyh.ttf
+# 可选：WATERMARK_OPACITY=120 WATERMARK_SPACING=140 WATERMARK_ANGLE=35 IMAGE_DPI=300
 ```
 
 ### 第三步：启动应用服务
@@ -68,10 +81,12 @@ docker compose up -d --build
 访问 `http://localhost:8000` 即可开始使用。
 
 ## 功能特性
+*   **双通道并行**：同一 PPT 同时生成 Markdown 与高清水印 PDF，任一完成即可下载，互不等待。
 *   **DeepSeek-OCR 深度适配**：支持 NGram 去重参数、Base64 图片编码，精准识别幻灯片内容。
-*   **智能显存保护**：Worker 会自动将超大图片压缩至 2048px 以内，防止大图导致 vLLM 显存溢出 (OOM)。
-*   **断点恢复**：任务中断或服务重启后，可点击“恢复”按钮继续处理未完成的页面。
-*   **实时日志**：前端通过 SSE 实时推送任务进度和 OCR 模型返回片段，方便调试。
+*   **高保真水印**：PNG 叠加交错水印，图片 PDF 无法复制文字；支持自定义水印文案/字体（挂载 `fonts/`）。
+*   **智能显存保护**：Worker 可对超大图片压缩，防止 vLLM 显存溢出 (可调 DPI)。
+*   **断点恢复**：任务中断或服务重启后可继续处理未完成页面。
+*   **实时日志与可视化**：前端彩色芯片、双进度条分离显示 OCR/水印状态，SSE 推送日志。
 
 ## 常见问题
 1.  **vLLM 启动失败**：检查 CUDA 驱动版本是否满足 vLLM 要求，或尝试降级 vLLM 版本。
@@ -79,6 +94,8 @@ docker compose up -d --build
 3.  **OOM (Out of Memory)**：
     *   检查是否开启了图片压缩（代码已默认开启）。
     *   尝试降低 vLLM 的 `gpu_memory_utilization` 或减少 Celery 并发数。
+4.  **水印状态不更新**：系统会检查 `_watermarked.pdf` 存在即回写 success，如仍异常请查看 `/data/logs/<job>.log`。
+5.  **字体不一致**：将 PPT 使用的字体放到 `fonts/`（挂载 `/data/fonts`），必要时设置 `WATERMARK_FONT`，重启后生效。
 
 ## 许可证
 MIT License

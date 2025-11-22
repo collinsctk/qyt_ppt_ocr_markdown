@@ -42,6 +42,37 @@ templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 app.mount("/static", StaticFiles(directory=str(Path(__file__).parent / "static")), name="static")
 
 
+def _compute_wm_status(job: Job, session: Session | None = None) -> str:
+    """确保水印状态与文件实际存在保持一致，并在需要时回写。"""
+    if not job.do_watermark:
+        return "off"
+
+    # 优先检查已记录路径
+    if job.watermark_pdf_path and Path(job.watermark_pdf_path).exists():
+        if job.watermark_status != "success":
+            job.watermark_status = "success"
+            if session:
+                session.add(job)
+                session.commit()
+        return "success"
+
+    # 尝试按约定文件名匹配
+    candidate = Path(settings.data_root) / "results" / f"{job.id}_watermarked.pdf"
+    if candidate.exists():
+        job.watermark_pdf_path = str(candidate)
+        job.watermark_status = "success"
+        if session:
+            session.add(job)
+            session.commit()
+        return "success"
+
+    # 如果有错误记录则返回 failed
+    if job.watermark_status == "failed":
+        return "failed"
+
+    return job.watermark_status or "pending"
+
+
 @app.on_event("startup")
 def on_startup():
     ensure_fonts()
@@ -71,13 +102,14 @@ def list_jobs(session: Session = Depends(get_session)):
     ).all()
     payload = []
     for job in jobs:
+        wm_status = _compute_wm_status(job, session=session)
         payload.append(
             {
                 "id": job.id,
                 "filename": job.filename,
                 "md5": job.md5,
                 "status": job.status.value,
-                "watermark_status": job.watermark_status,
+                "watermark_status": wm_status,
                 "do_ocr": job.do_ocr,
                 "do_watermark": job.do_watermark,
                 "total_pages": job.total_pages,
@@ -94,12 +126,13 @@ def job_status(job_id: str, session: Session = Depends(get_session)):
     job = session.get(Job, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
+    wm_status = _compute_wm_status(job, session=session)
     return {
         "id": job.id,
         "filename": job.filename,
         "md5": job.md5,
         "status": job.status.value,
-        "watermark_status": job.watermark_status,
+        "watermark_status": wm_status,
         "do_ocr": job.do_ocr,
         "do_watermark": job.do_watermark,
         "total_pages": job.total_pages,
@@ -118,6 +151,7 @@ def job_result(job_id: str, session: Session = Depends(get_session)):
     job = session.get(Job, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
+    wm_status = _compute_wm_status(job, session=session)
     slides = session.exec(select(Slide).where(Slide.job_id == job_id).order_by(Slide.page_number)).all()
     return {
         "job": {
@@ -125,7 +159,7 @@ def job_result(job_id: str, session: Session = Depends(get_session)):
             "filename": job.filename,
             "md5": job.md5,
             "status": job.status.value,
-            "watermark_status": job.watermark_status,
+            "watermark_status": wm_status,
             "do_ocr": job.do_ocr,
             "do_watermark": job.do_watermark,
             "total_pages": job.total_pages,
@@ -301,6 +335,29 @@ def start_job(job_id: str, body: StartReq, session: Session = Depends(get_sessio
     convert_ppt.delay(job.id)
     append_log(job.id, f"用户触发开始，水印文本: {wm_text if job.do_watermark else '未启用水印'}", settings.data_root)
     return {"ok": True}
+
+
+class OptionUpdate(BaseModel):
+    do_ocr: bool
+    do_watermark: bool
+    watermark_text: str | None = None
+
+
+@app.post("/api/job/{job_id}/options")
+def update_options(job_id: str, body: OptionUpdate, session: Session = Depends(get_session)):
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    # 仅允许未开始的任务修改选项
+    if job.total_pages > 0 or job.status not in {JobStatus.pending, JobStatus.failed, JobStatus.partial, JobStatus.success} and job.status != JobStatus.pending:
+        raise HTTPException(status_code=400, detail="job already started")
+    job.do_ocr = body.do_ocr
+    job.do_watermark = body.do_watermark
+    job.watermark_text = body.watermark_text or job.watermark_text
+    session.add(job)
+    session.commit()
+    append_log(job.id, f"更新任务选项: OCR={job.do_ocr}, 水印={job.do_watermark}, 文本={job.watermark_text}", settings.data_root)
+    return {"ok": True, "do_ocr": job.do_ocr, "do_watermark": job.do_watermark, "watermark_text": job.watermark_text}
 
 
 @app.post("/api/upload")

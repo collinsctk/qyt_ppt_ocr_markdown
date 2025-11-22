@@ -158,13 +158,30 @@
     .status.partial { background: rgba(234, 179, 8, 0.15); color: var(--warn); }
     .status.failed { background: rgba(244, 63, 94, 0.15); color: var(--danger); }
     .chip {
-      padding: 4px 8px;
-      border-radius: 8px;
-      background: rgba(255,255,255,0.06);
-      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 999px;
       font-size: 12px;
-      color: var(--muted);
+      font-weight: 700;
+      border: 1px solid var(--border);
+      display: inline-block;
+      min-width: 60px;
+      text-align: center;
     }
+    .chip.running { background: rgba(34,211,238,0.2); color: var(--accent); border-color: rgba(34,211,238,0.4); }
+    .chip.success { background: rgba(34,197,94,0.2); color: var(--success); border-color: rgba(34,197,94,0.35); }
+    .chip.failed { background: rgba(244,63,94,0.18); color: var(--danger); border-color: rgba(244,63,94,0.35); }
+    .chip.pending { background: rgba(148,163,184,0.16); color: var(--muted); border-color: rgba(148,163,184,0.35); }
+    .badge-bar { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; margin-top:8px; }
+    .task-badge {
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-weight: 800;
+      color: #0b1220;
+      border: 1px solid rgba(255,255,255,0.15);
+    }
+    .task-badge.ocr { background: linear-gradient(120deg, #22d3ee, #0ea5e9); }
+    .task-badge.wm { background: linear-gradient(120deg, #f59e0b, #f97316); }
+    .task-badge.off { background: rgba(148,163,184,0.12); color: #e2e8f0; }
     .link-btn {
       color: var(--accent);
       text-decoration: none;
@@ -178,21 +195,18 @@
       border-radius: 999px;
       overflow: hidden;
     }
-    .bar {
-      height: 100%;
-      background: linear-gradient(120deg, #22d3ee, #a855f7);
-      width: 0%;
-      transition: width 0.3s ease;
-    }
+    .bar { height: 100%; width: 0%; transition: width 0.3s ease; }
+    .bar-ocr { background: linear-gradient(120deg, #22d3ee, #0ea5e9); }
+    .bar-wm { background: linear-gradient(120deg, #f59e0b, #f97316); }
   </style>
 </head>
-<body data-initial-model="{{ initial_model | default('-') }}" data-initial-prompt="{{ initial_prompt | default('') }}">
+<body data-initial-model="{{ initial_model | default('-') }}" data-initial-prompt="{{ initial_prompt | default('') }}" data-initial-watermark="{{ initial_watermark | default('') }}">
   <header>
     <div class="brand">
       <div class="logo">OCR</div>
       <div>
-        <h1>PPT → Markdown OCR</h1>
-        <div class="subtitle">批量上传 · 保守并发 · 可恢复进度 · 直接下载 MD</div>
+        <h1>乾颐堂 PPT 综合处理系统</h1>
+        <div class="subtitle">批量上传 · OCR 转 Markdown · 高清水印 PDF · 可恢复进度</div>
       </div>
     </div>
     <div class="actions">
@@ -226,6 +240,7 @@
             生成水印 PDF
           </label>
         </div>
+        <div class="badge-bar" id="task-badges"></div>
         <button class="upload-btn" id="pick">选择文件</button>
         <input type="file" id="file-input" class="file-input" multiple accept=".ppt,.pptx">
       </div>
@@ -234,7 +249,7 @@
       <div style="min-width:240px;flex:1;">
         <div class="small">水印配置</div>
         <div class="tips" style="margin-top:6px;">输入水印文本并点击生成。PDF 由水印图片合并，无法复制文字。</div>
-        <input id="wm-text" style="margin-top:10px;width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:rgba(255,255,255,0.04);color:var(--text);" placeholder="示例：乾颐堂 · CONFIDENTIAL">
+        <input id="wm-text" style="margin-top:10px;width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:rgba(255,255,255,0.04);color:var(--text);" placeholder="示例：乾颐堂 · CONFIDENTIAL" value="{{ initial_watermark or '' }}">
       </div>
     </section>
 
@@ -282,8 +297,10 @@
     const doOcr = document.getElementById('do-ocr');
     const doWatermark = document.getElementById('do-watermark');
     const wmText = document.getElementById('wm-text');
+    const badgeBar = document.getElementById('task-badges');
     let logSource = null;
     let currentLogJob = null;
+    let jobsCache = [];
 
     pickBtn.onclick = () => fileInput.click();
     fileInput.onchange = () => handleFiles(fileInput.files);
@@ -301,6 +318,9 @@
 
     refreshBtn.onclick = loadJobs;
     clearLogBtn.onclick = () => { logBox.textContent = ''; };
+    doOcr.onchange = () => { updateBadgeBar(); applyOptionsPending(); };
+    doWatermark.onchange = () => { updateBadgeBar(); applyOptionsPending(); };
+    updateBadgeBar();
     promptSaveBtn.onclick = async () => {
       try {
         const text = promptTextarea.value.trim();
@@ -350,7 +370,32 @@
     async function loadJobs() {
       const res = await fetch('/api/jobs');
       const data = await res.json();
-      renderJobs(data.items || []);
+      jobsCache = data.items || [];
+      renderJobs(jobsCache);
+    }
+
+    function updateBadgeBar() {
+      badgeBar.innerHTML = '';
+      if (doOcr.checked) {
+        const o = document.createElement('span');
+        o.className = 'task-badge ocr';
+        o.textContent = '执行 OCR → Markdown';
+        badgeBar.appendChild(o);
+      }
+      if (doWatermark.checked) {
+        const w = document.createElement('span');
+        w.className = 'task-badge wm';
+        w.textContent = '生成水印 PDF';
+        badgeBar.appendChild(w);
+      }
+      if (!doOcr.checked && !doWatermark.checked) {
+        const m = document.createElement('span');
+        m.className = 'task-badge';
+        m.style.background = 'rgba(148,163,184,0.15)';
+        m.style.color = '#e2e8f0';
+        m.textContent = '未选择任务';
+        badgeBar.appendChild(m);
+      }
     }
 
     function renderJobs(items) {
@@ -358,29 +403,62 @@
       items.forEach(item => {
         const tr = document.createElement('tr');
         const actions = [];
-        actions.push(`<a class="link-btn" href="/api/result/${item.id}/md" target="_blank">MD</a>`);
-        actions.push(`<a class="link-btn" href="javascript:void(0)" data-log="${item.id}">日志</a>`);
-        actions.push(`<a class="link-btn" href="/api/result/${item.id}/watermark" target="_blank">水印PDF</a>`);
+        // 操作按钮行：开始 / 暂停 / 停止 / 删除
+        const actionRow = `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <button class="pill-btn accent" data-start="${item.id}" ${!(item.status==='pending' && item.total_pages===0) ? 'disabled' : ''}>开始</button>
+            <button class="pill-btn" data-pause="${item.id}" ${['running','converting','pending'].includes(item.status) ? '' : 'disabled'}>暂停</button>
+            <button class="pill-btn danger" data-stop="${item.id}" ${['running','converting','pending','paused'].includes(item.status) ? '' : 'disabled'}>停止</button>
+            <button class="pill-btn danger" data-delete="${item.id}">删除</button>
+          </div>`;
+        const downloadRow = `
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:6px;">
+            <a class="link-btn" href="/api/result/${item.id}/md" target="_blank">MD</a>
+            <a class="link-btn" href="/api/result/${item.id}/watermark" target="_blank">水印PDF</a>
+            <button class="pill-btn" data-log-btn="${item.id}">日志</button>
+          </div>`;
+        actions.push(actionRow + downloadRow);
         const taskChips = [];
-        if (item.do_ocr) taskChips.push('<span class="chip">OCR</span>');
-        if (item.do_watermark) taskChips.push(`<span class="chip">水印(${item.watermark_status || '-'})</span>`);
-        if (item.status === 'pending' && item.total_pages === 0) {
-          actions.unshift(`<button class="pill-btn accent" data-start="${item.id}" data-watermark="${item.do_watermark}">开始</button>`);
+        if (item.do_ocr) {
+          const ocrClass = (['success','partial'].includes(item.status)
+            ? 'success'
+            : ['failed'].includes(item.status)
+            ? 'failed'
+            : ['running','converting','pending','paused'].includes(item.status)
+            ? 'running'
+            : 'pending');
+          taskChips.push(`<span class="chip ${ocrClass}">OCR</span>`);
+        }
+        if (item.do_watermark) {
+          const wmStatus = item.watermark_status || 'pending';
+          const wmClass = wmStatus === 'success'
+            ? 'success'
+            : wmStatus === 'failed'
+            ? 'failed'
+            : wmStatus === 'running'
+            ? 'running'
+            : 'pending';
+          taskChips.push(`<span class="chip ${wmClass}">水印</span>`);
         }
         if (['running','pending','converting'].includes(item.status)) {
-          actions.push(`<button class="pill-btn" data-pause="${item.id}">暂停</button>`);
-          actions.push(`<button class="pill-btn danger" data-stop="${item.id}">停止</button>`);
-        } else if (item.status === 'paused') {
-          actions.push(`<button class="pill-btn accent" data-resume="${item.id}">恢复</button>`);
-          actions.push(`<button class="pill-btn danger" data-stop="${item.id}">停止</button>`);
+          // no-op, buttons状态上已处理
         }
-        actions.push(`<button class="pill-btn danger" data-delete="${item.id}">删除</button>`);
         tr.innerHTML = `
           <td>${item.filename}<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">${taskChips.join('')}</div></td>
-          <td><span class="status ${item.status}">${item.status}</span></td>
           <td>
-            <div class="progress"><div class="bar" style="width:${item.total_pages ? Math.round((item.completed_pages / item.total_pages) * 100) : 0}%"></div></div>
-            <div class="small">${item.completed_pages}/${item.total_pages || '-'} 完成，失败 ${item.failed_pages}</div>
+            ${item.do_ocr ? `<div class="small"><span class="chip ${['success','partial'].includes(item.status)?'success':(['failed'].includes(item.status)?'failed':'running')}">OCR ${item.status}</span></div>` : '<div class="small"><span class="chip off">OCR 未启用</span></div>'}
+            ${item.do_watermark ? `<div class="small"><span class="chip ${item.watermark_status==='success'?'success':item.watermark_status==='failed'?'failed':item.watermark_status==='running'?'running':'pending'}">水印 ${item.watermark_status || 'pending'}</span></div>` : '<div class="small"><span class="chip off">水印 未启用</span></div>'}
+          </td>
+          <td>
+            ${item.do_ocr ? `
+              <div class="progress"><div class="bar bar-ocr" style="width:${item.total_pages ? Math.round((item.completed_pages / item.total_pages) * 100) : (['running','converting','pending'].includes(item.status)?5:0)}%"></div></div>
+              <div class="small">OCR: ${item.completed_pages}/${item.total_pages || '-'}</div>` : ''}
+            ${item.do_watermark ? (() => {
+              const wm = item.watermark_status || 'pending';
+              const pct = wm==='success'?100 : wm==='failed'?100 : wm==='running'?60 : 0;
+              return `<div class="progress" style="margin-top:6px;"><div class="bar bar-wm" style="width:${pct}%"></div></div>
+                      <div class="small">水印: ${wm}</div>`;
+            })() : ''}
           </td>
           <td class="small">${item.md5}</td>
           <td style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${actions.join('')}</td>
@@ -392,12 +470,11 @@
         el.onclick = () => startLogStream(el.dataset.log, items.find(it => it.id === el.dataset.log));
       });
       document.querySelectorAll('[data-pause]').forEach(el => el.onclick = () => jobAction(el.dataset.pause, 'pause'));
-      document.querySelectorAll('[data-resume]').forEach(el => el.onclick = () => jobAction(el.dataset.resume, 'resume'));
       document.querySelectorAll('[data-stop]').forEach(el => el.onclick = () => jobAction(el.dataset.stop, 'stop'));
       document.querySelectorAll('[data-delete]').forEach(el => el.onclick = () => jobAction(el.dataset.delete, 'delete'));
       document.querySelectorAll('[data-start]').forEach(el => el.onclick = () => startJob(el.dataset.start, el.dataset.watermark === 'true'));
-      document.querySelectorAll('[data-log]').forEach(el => {
-        el.onclick = () => startLogStream(el.dataset.log, items.find(it => it.id === el.dataset.log));
+      document.querySelectorAll('[data-log-btn]').forEach(el => {
+        el.onclick = () => startLogStream(el.dataset.logBtn, items.find(it => it.id === el.dataset.logBtn));
       });
     }
 
@@ -408,9 +485,9 @@
           const res = await fetch(`/api/status/${id}`);
           if (!res.ok) continue;
           const data = await res.json();
-          if (['success','partial','failed'].includes(data.status)) {
-            pending.delete(id);
-          }
+          const wmDone = (!data.do_watermark) || ['success','failed','off'].includes(data.watermark_status || '');
+          const ocrDone = ['success','partial','failed'].includes(data.status);
+          if (ocrDone && wmDone) pending.delete(id);
         }
         loadJobs();
         if (pending.size === 0) clearInterval(timer);
@@ -423,8 +500,10 @@
     const bodyEl = document.body;
     const initialModel = bodyEl.dataset.initialModel || '';
     const initialPrompt = bodyEl.dataset.initialPrompt || '';
+    const initialWatermark = bodyEl.dataset.initialWatermark || '';
     if (!modelSpan.textContent || modelSpan.textContent === '-') modelSpan.textContent = initialModel || '-';
     if (!promptTextarea.value) promptTextarea.value = initialPrompt;
+    if (!wmText.value) wmText.value = initialWatermark;
 
     async function loadConfig() {
       try {
@@ -433,9 +512,11 @@
         const data = await res.json();
         modelSpan.textContent = data.model || initialModel || '-';
         promptTextarea.value = data.prompt || initialPrompt || '';
+        if (!wmText.value) wmText.value = data.watermark_text_default || initialWatermark;
       } catch (err) {
         if (!modelSpan.textContent) modelSpan.textContent = initialModel || '加载失败';
         if (!promptTextarea.value) promptTextarea.value = initialPrompt;
+        if (!wmText.value) wmText.value = initialWatermark;
         console.error('加载配置失败', err);
       }
     }
@@ -497,6 +578,44 @@
       } catch (err) {
         alert('开始任务失败：' + err);
       }
+    }
+
+    async function applyOptions(jobId) {
+      try {
+        const text = wmText.value || '';
+        const res = await fetch(`/api/job/${jobId}/options`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            do_ocr: doOcr.checked,
+            do_watermark: doWatermark.checked,
+            watermark_text: doWatermark.checked ? text || null : null,
+          }),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        loadJobs();
+      } catch (err) {
+        alert('更新选项失败：' + err);
+      }
+    }
+
+    async function applyOptionsPending() {
+      const pending = jobsCache.filter(j => j.status === 'pending' && j.total_pages === 0);
+      if (!pending.length) return;
+      const text = wmText.value || '';
+      const body = JSON.stringify({
+        do_ocr: doOcr.checked,
+        do_watermark: doWatermark.checked,
+        watermark_text: doWatermark.checked ? text || null : null,
+      });
+      await Promise.all(pending.map(j =>
+        fetch(`/api/job/${j.id}/options`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        })
+      ));
+      loadJobs();
     }
   </script>
 </body>

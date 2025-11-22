@@ -26,7 +26,7 @@ class Settings:
         self.ocr_timeout: int = int(os.getenv("OCR_TIMEOUT", "600"))
         self.max_retries: int = int(os.getenv("OCR_MAX_RETRIES", "3"))
         self.log_level: str = os.getenv("LOG_LEVEL", "INFO")
-        self.watermark_text: str = os.getenv("WATERMARK_TEXT", "CONFIDENTIAL · 乾颐堂")
+        self.watermark_text: str = os.getenv("WATERMARK_TEXT", "乾颐堂 · 现任明教教主")
         self.watermark_opacity: int = int(os.getenv("WATERMARK_OPACITY", "80"))  # 0-255
         self.watermark_spacing: int = int(os.getenv("WATERMARK_SPACING", "140"))
         self.watermark_angle: int = int(os.getenv("WATERMARK_ANGLE", "35"))
