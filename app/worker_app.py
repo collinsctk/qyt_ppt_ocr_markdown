@@ -1,11 +1,14 @@
 import base64
+import gc
 import json
 import os
 import uuid
+from io import BytesIO
 from pathlib import Path
 from typing import List
 
 import requests
+from PIL import Image
 from celery import Celery
 from celery.utils.log import get_task_logger
 from ollama import Client
@@ -244,11 +247,28 @@ def ocr_slide(self, slide_id: int):
         prompt = get_prompt_text(settings.data_root, settings.ocr_prompt)
         append_log(job.id, f"OCR 开始: 第 {slide.page_number} 页", settings.data_root)
 
+        # 预处理图片：调整大小以避免 Ollama OOM (特别是 200+ 页 PPT 可能包含大尺寸图片)
+        image_data = None
+        try:
+            with Image.open(slide.image_path) as img:
+                # 限制最大边长为 2048，保证显存安全
+                max_dim = 2048
+                if max(img.size) > max_dim:
+                    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                
+                buf = BytesIO()
+                img.save(buf, format="PNG")
+                image_data = buf.getvalue()
+        except Exception as e:
+            logger.warning(f"图片预处理失败 {slide.image_path}: {e}")
+            # 如果处理失败，回退到使用路径（但可能面临 OOM 风险）
+            pass
+
         try:
             resp = client.generate(
                 model=settings.ocr_model,
                 prompt=prompt,
-                images=[slide.image_path],
+                images=[image_data] if image_data else [slide.image_path],
                 stream=False,
                 options={"temperature": 0, "num_predict": 4096},
             )
