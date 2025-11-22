@@ -1,6 +1,7 @@
 import base64
 import gc
 import json
+import mimetypes
 import os
 import uuid
 from io import BytesIO
@@ -11,7 +12,7 @@ import requests
 from PIL import Image
 from celery import Celery
 from celery.utils.log import get_task_logger
-from ollama import Client
+from openai import OpenAI  # Switch to OpenAI compatible client for vLLM
 from pdf2image import convert_from_path
 from sqlmodel import select
 
@@ -34,7 +35,12 @@ celery.conf.update(
 )
 
 logger = get_task_logger(__name__)
-client = Client(host=settings.ollama_host)
+
+# Initialize OpenAI client for vLLM (or any OpenAI compatible endpoint)
+client = OpenAI(
+    api_key=settings.ocr_api_key,
+    base_url=settings.ocr_api_base,
+)
 
 
 def _update_job_stats(session: Session, job: Job) -> None:
@@ -247,8 +253,8 @@ def ocr_slide(self, slide_id: int):
         prompt = get_prompt_text(settings.data_root, settings.ocr_prompt)
         append_log(job.id, f"OCR 开始: 第 {slide.page_number} 页", settings.data_root)
 
-        # 预处理图片：调整大小以避免 Ollama OOM (特别是 200+ 页 PPT 可能包含大尺寸图片)
-        image_data = None
+        # 预处理图片：调整大小以避免 OOM (特别是 200+ 页 PPT 可能包含大尺寸图片)
+        image_b64_str = ""
         try:
             with Image.open(slide.image_path) as img:
                 # 限制最大边长为 2048，保证显存安全
@@ -257,22 +263,62 @@ def ocr_slide(self, slide_id: int):
                     img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
                 
                 buf = BytesIO()
+                # 统一转为 JPEG 或 PNG，这里用 PNG 保证质量
                 img.save(buf, format="PNG")
-                image_data = buf.getvalue()
+                image_bytes = buf.getvalue()
+                image_b64_str = base64.b64encode(image_bytes).decode("utf-8")
         except Exception as e:
             logger.warning(f"图片预处理失败 {slide.image_path}: {e}")
-            # 如果处理失败，回退到使用路径（但可能面临 OOM 风险）
-            pass
+            # 失败尝试直接读原图
+            try:
+                with open(slide.image_path, "rb") as f:
+                     image_b64_str = base64.b64encode(f.read()).decode("utf-8")
+            except Exception as ex:
+                 logger.error(f"读取原图失败: {ex}")
+
+        if not image_b64_str:
+             # 实在读不到图片，标记失败
+             slide.status = SlideStatus.failed
+             slide.error = "无法读取或处理图片文件"
+             session.add(slide)
+             session.commit()
+             return
 
         try:
-            resp = client.generate(
+            # 构造 OpenAI Vision 格式的消息
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/png;base64,{image_b64_str}"
+                            },
+                        },
+                    ],
+                }
+            ]
+            
+            # DeepSeek-OCR on vLLM 特定参数
+            extra_body = {
+                "vllm_xargs": {
+                    "ngram_size": 30,
+                    "window_size": 90,
+                },
+                "skip_special_tokens": False,
+            }
+
+            resp = client.chat.completions.create(
                 model=settings.ocr_model,
-                prompt=prompt,
-                images=[image_data] if image_data else [slide.image_path],
-                stream=False,
-                options={"temperature": 0, "num_predict": 4096},
+                messages=messages,
+                temperature=0.0,
+                max_tokens=4096,
+                extra_body=extra_body
             )
-            content = (resp.get("response") or resp.get("message") or "").strip()
+            
+            content = (resp.choices[0].message.content or "").strip()
 
             def _looks_valid(txt: str) -> bool:
                 """放宽校验逻辑，只要非空且有一定长度即可，不强求 Markdown 格式。"""
@@ -283,40 +329,18 @@ def ocr_slide(self, slide_id: int):
                     return False
                 return True
 
-            # 若内容为空或异常，兜底用 /api/generate
-            prompt_phrase = "请识别图片中的所有文字"
-            bad_content = (
-                not _looks_valid(content)
-                or content.count(prompt_phrase) > 2
-            )
-            if bad_content:
-                with open(slide.image_path, "rb") as fp:
-                    img_b64 = base64.b64encode(fp.read()).decode("ascii")
-                fb_payload = {
-                    "model": settings.ocr_model,
-                    "prompt": prompt,
-                    "images": [img_b64],
-                    "stream": False,
-                    "options": {"num_predict": 4096, "temperature": 0},
-                }
-                fb_resp = requests.post(
-                    f"{settings.ollama_host}/api/generate",
-                    json=fb_payload,
-                    timeout=(10, settings.ocr_timeout + 120),
-                )
-                if fb_resp.status_code != 200:
-                    raise RuntimeError(f"Ollama generate 兜底失败: {fb_resp.status_code} {fb_resp.text}")
-                fb_data = fb_resp.json()
-                content = (fb_data.get("response") or fb_data.get("thinking") or "").strip()
-
-            if not content.strip():
-                raise RuntimeError("Ollama 返回空内容(含兜底)")
+            if not _looks_valid(content):
+                raise RuntimeError("OCR 返回内容为空或过短")
+            
             # 简单清洗：去除提示语复读、合并连续重复行
+            # 针对 DeepSeek-OCR 可能返回的特殊 token 进行清洗（如果有）
             def _clean_md(txt: str) -> str:
+                # DeepSeek-OCR 的内容通常比较干净，这里主要做一些通用的清理
                 lines = []
                 last = None
                 for line in txt.splitlines():
-                    if prompt_phrase in line:
+                    # 跳过提示词复读 (如果模型把 prompt 也输出的话)
+                    if "Convert the document" in line:
                         continue
                     if line.strip() == last:
                         continue
