@@ -253,21 +253,21 @@ def ocr_slide(self, slide_id: int):
                 options={"temperature": 0, "num_predict": 4096},
             )
             content = (resp.get("response") or resp.get("message") or "").strip()
-            def _looks_like_md(txt: str) -> bool:
-                """粗略判断是否像 Markdown，避免模型返回长篇“思考过程”."""
-                t = txt.lstrip()
-                starts = ("#", "-", "*", "<", "1.", "2.", "3.", "|")
-                if any(t.startswith(s) for s in starts):
-                    return True
-                markers = ["\n- ", "\n* ", "\n#", "<table", "</table>", "|"]
-                return any(m in txt for m in markers)
+
+            def _looks_valid(txt: str) -> bool:
+                """放宽校验逻辑，只要非空且有一定长度即可，不强求 Markdown 格式。"""
+                if not txt or not txt.strip():
+                    return False
+                # 长度过短可能是幻觉或无意义字符
+                if len(txt.strip()) < 5:
+                    return False
+                return True
+
             # 若内容为空或异常，兜底用 /api/generate
             prompt_phrase = "请识别图片中的所有文字"
             bad_content = (
-                not content.strip()
-                or not _looks_like_md(content)
+                not _looks_valid(content)
                 or content.count(prompt_phrase) > 2
-                or len(content.strip()) < 12
             )
             if bad_content:
                 with open(slide.image_path, "rb") as fp:
@@ -288,6 +288,7 @@ def ocr_slide(self, slide_id: int):
                     raise RuntimeError(f"Ollama generate 兜底失败: {fb_resp.status_code} {fb_resp.text}")
                 fb_data = fb_resp.json()
                 content = (fb_data.get("response") or fb_data.get("thinking") or "").strip()
+
             if not content.strip():
                 raise RuntimeError("Ollama 返回空内容(含兜底)")
             # 简单清洗：去除提示语复读、合并连续重复行
