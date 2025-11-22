@@ -4,6 +4,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, List, Tuple
 
+from glob import glob
+from PIL import Image, ImageDraw, ImageFont
 from config import settings
 
 # 默认提示词，支持被环境变量覆盖
@@ -62,3 +64,88 @@ def set_prompt_text(base_dir: Path, text: str) -> None:
     """保存全局提示词。"""
     p = _prompt_path(base_dir)
     p.write_text(text.strip(), encoding="utf-8")
+
+
+def _find_font_path() -> str | None:
+    """尽量找到合适的中文字体路径，否则返回 None。"""
+    # 优先使用用户指定的字体路径/文件名
+    if settings.watermark_font:
+        # 若提供的是绝对路径或相对路径
+        user_path = Path(settings.watermark_font)
+        if user_path.exists():
+            return str(user_path)
+        # 若提供的是文件名，则在常见目录搜索
+        for p in glob(f"/data/fonts/{settings.watermark_font}") + glob(
+            f"/usr/share/fonts/**/{settings.watermark_font}", recursive=True
+        ):
+            return p
+    candidates = []
+    # 优先尝试微软雅黑系列（如用户挂载了 Windows 字体）
+    candidates += glob("/data/fonts/*msyh*") + glob("/usr/share/fonts/**/msyh*.*", recursive=True)
+    candidates += glob("/data/fonts/*YaHei*") + glob("/usr/share/fonts/**/YaHei*.*", recursive=True)
+    candidates += glob("/data/fonts/*.ttf") + glob("/data/fonts/*.otf")
+    candidates += glob("/usr/share/fonts/truetype/custom/*.ttf") + glob("/usr/share/fonts/truetype/custom/*.otf")
+    candidates += glob("/usr/share/fonts/opentype/noto/*.otf") + glob("/usr/share/fonts/opentype/noto/*.ttc")
+    candidates += glob("/usr/share/fonts/truetype/noto/*.ttf") + glob("/usr/share/fonts/truetype/noto/*.ttc")
+    candidates += glob("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    for path in candidates:
+        if Path(path).exists():
+            return path
+    return None
+
+
+def apply_watermark(
+    image_path: Path,
+    text: str,
+    out_path: Path,
+    angle: int,
+    spacing: int,
+    opacity: int,
+) -> None:
+    """在图片上铺满斜向水印，并输出为高质量 PNG。"""
+    base = Image.open(image_path).convert("RGBA")
+    watermark_layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(watermark_layer)
+
+    font_size = int(min(base.size) * 0.06)
+    font_path = _find_font_path()
+    if font_path:
+        try:
+            font = ImageFont.truetype(font_path, font_size)
+        except Exception:
+            font = ImageFont.load_default()
+    else:
+        font = ImageFont.load_default()
+
+    try:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        text_w, text_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    except Exception:  # Pillow 旧版兼容
+        text_w, text_h = draw.textsize(text, font=font)
+    # 增加内边距防止旋转后裁切
+    pad = max(4, font_size // 3)
+    tmp = Image.new("RGBA", (text_w + pad * 2, text_h + pad * 2), (0, 0, 0, 0))
+    # 实心字，提高清晰度；如需要空心可调小 stroke
+    ImageDraw.Draw(tmp).text(
+        (pad, pad),
+        text,
+        font=font,
+        fill=(40, 40, 40, max(opacity, 120)),
+        stroke_width=0,
+    )
+    rotated = tmp.rotate(angle, expand=1)
+    rw, rh = rotated.size
+
+    step_x = max(rw + spacing, int(rw * 1.2))
+    step_y = max(rh + spacing, int(rh * 1.2))
+    # 交错排列，减少重叠
+    row_idx = 0
+    for y in range(-step_y, base.size[1] + step_y, step_y):
+        offset_x = 0 if row_idx % 2 == 0 else step_x // 2
+        for x in range(-step_x + offset_x, base.size[0] + step_x, step_x):
+            watermark_layer.paste(rotated, (x, y), rotated)
+        row_idx += 1
+
+    watermarked = Image.alpha_composite(base, watermark_layer)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    watermarked.convert("RGB").save(out_path, format="PNG", quality=98)

@@ -18,8 +18,9 @@ from sqlmodel import select
 
 from config import settings
 from db import Session, engine
+from font_bootstrap import ensure_fonts
 from models import Job, JobStatus, Slide, SlideStatus
-from utils import append_log, get_prompt_text, run_command
+from utils import append_log, apply_watermark, get_prompt_text, run_command
 
 celery = Celery(
     "ppt_ocr",
@@ -41,6 +42,9 @@ client = OpenAI(
     api_key=settings.ocr_api_key,
     base_url=settings.ocr_api_base,
 )
+
+# 确保字体就绪（转换 & 水印）
+ensure_fonts()
 
 
 def _update_job_stats(session: Session, job: Job) -> None:
@@ -168,7 +172,7 @@ def convert_ppt(self, job_id: str):
             # PDF -> PNG (逐页路径)
             images: List[Path] = convert_from_path(
                 str(pdf_path),
-                dpi=200,
+                dpi=settings.image_dpi,
                 fmt="png",
                 output_folder=str(slides_dir),
                 output_file="slide",
@@ -185,26 +189,43 @@ def convert_ppt(self, job_id: str):
                 return
             append_log(job.id, f"PDF 转 PNG 完成，生成 {len(images)} 张", settings.data_root)
 
-            # 新建 Slide 记录并派发 OCR
-            for idx, image in enumerate(images, start=1):
-                slide = Slide(
-                    job_id=job.id,
-                    page_number=idx,
-                    image_path=str(image),
-                    status=SlideStatus.pending,
-                )
-                session.add(slide)
-            session.commit()
+            job.total_pages = len(images)
 
-            job.status = JobStatus.running
-            session.add(job)
-            session.commit()
-            append_log(job.id, f"转换完成，共 {len(images)} 页，开始入队 OCR", settings.data_root)
+            if job.do_ocr:
+                # 新建 Slide 记录并派发 OCR
+                for idx, image in enumerate(images, start=1):
+                    slide = Slide(
+                        job_id=job.id,
+                        page_number=idx,
+                        image_path=str(image),
+                        status=SlideStatus.pending,
+                    )
+                    session.add(slide)
+                session.commit()
 
-            for slide in session.exec(
-                select(Slide).where(Slide.job_id == job.id, Slide.status == SlideStatus.pending)
-            ):
-                ocr_slide.delay(slide.id)
+                job.status = JobStatus.running
+                session.add(job)
+                session.commit()
+                append_log(job.id, f"转换完成，共 {len(images)} 页，开始入队 OCR", settings.data_root)
+
+                for slide in session.exec(
+                    select(Slide).where(Slide.job_id == job.id, Slide.status == SlideStatus.pending)
+                ):
+                    ocr_slide.delay(slide.id)
+            else:
+                job.completed_pages = len(images)
+                job.failed_pages = 0
+                job.status = JobStatus.success
+                session.add(job)
+                session.commit()
+                append_log(job.id, f"转换完成，共 {len(images)} 页（未开启 OCR）", settings.data_root)
+
+            if job.do_watermark:
+                job.watermark_status = "running"
+                session.add(job)
+                session.commit()
+                watermark_job.delay(job.id, job.watermark_text)
+                append_log(job.id, f"已提交水印 PDF 任务，文本: {job.watermark_text}", settings.data_root)
 
         except Exception as exc:  # noqa: BLE001
             logger.exception("convert_ppt failed for job %s", job_id)
@@ -428,3 +449,61 @@ def enqueue_pending(job_id: str) -> int:
         if pending_slides:
             append_log(job.id, f"重新入队 OCR：{len(pending_slides)} 页", settings.data_root)
         return len(pending_slides)
+
+
+@celery.task(bind=True, max_retries=1, default_retry_delay=10)
+def watermark_job(self, job_id: str, text: str | None = None):
+    """将现有切片加水印并合并成 PDF。"""
+    with Session(engine) as session:
+        job = session.get(Job, job_id)
+        if not job:
+            logger.error("Job %s not found", job_id)
+            return
+        try:
+            slides_dir = Path(settings.data_root / "slides" / job.id)
+            if not slides_dir.exists():
+                raise RuntimeError("没有找到切片目录，请先完成转换")
+            images = sorted(slides_dir.glob("*.png"))
+            if not images:
+                raise RuntimeError("切片为空，无法生成水印 PDF")
+
+            wm_dir = Path(settings.data_root / "watermarked" / job.id)
+            wm_dir.mkdir(parents=True, exist_ok=True)
+            wm_text = text or job.watermark_text or settings.watermark_text
+            angle = settings.watermark_angle
+            spacing = settings.watermark_spacing
+            opacity = settings.watermark_opacity
+
+            append_log(job.id, f"开始生成水印图片，文本: {wm_text}", settings.data_root)
+            wm_images = []
+            for img in images:
+                out_img = wm_dir / img.name
+                apply_watermark(
+                    image_path=img,
+                    text=wm_text,
+                    out_path=out_img,
+                    angle=angle,
+                    spacing=spacing,
+                    opacity=opacity,
+                )
+                wm_images.append(out_img)
+
+            # 合并为 PDF（图片模式保证无法复制文字）
+            pdf_path = Path(settings.data_root / "results" / f"{job.id}_watermarked.pdf")
+            pil_images = [Image.open(p).convert("RGB") for p in wm_images]
+            if not pil_images:
+                raise RuntimeError("水印图片为空")
+            pil_images[0].save(pdf_path, save_all=True, append_images=pil_images[1:], format="PDF", resolution=300)
+            job.watermark_pdf_path = str(pdf_path)
+            job.watermark_error = None
+            job.watermark_status = "success"
+            session.add(job)
+            session.commit()
+            append_log(job.id, f"水印 PDF 生成完成: {pdf_path.name}", settings.data_root)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("watermark_job failed for %s", job_id)
+            job.watermark_error = str(exc)
+            job.watermark_status = "failed"
+            session.add(job)
+            session.commit()
+            raise self.retry(exc=exc)

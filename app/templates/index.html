@@ -157,6 +157,14 @@
     .status.success { background: rgba(34, 197, 94, 0.15); color: var(--success); }
     .status.partial { background: rgba(234, 179, 8, 0.15); color: var(--warn); }
     .status.failed { background: rgba(244, 63, 94, 0.15); color: var(--danger); }
+    .chip {
+      padding: 4px 8px;
+      border-radius: 8px;
+      background: rgba(255,255,255,0.06);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
     .link-btn {
       color: var(--accent);
       text-decoration: none;
@@ -178,7 +186,7 @@
     }
   </style>
 </head>
-<body>
+<body data-initial-model="{{ initial_model | default('-') }}" data-initial-prompt="{{ initial_prompt | default('') }}">
   <header>
     <div class="brand">
       <div class="logo">OCR</div>
@@ -195,9 +203,9 @@
   <main>
     <section class="card" style="display:flex;flex-direction:column;gap:12px;">
       <div class="small">全局设置</div>
-      <div class="small">当前模型：<span id="current-model">-</span></div>
+      <div class="small">当前模型：<span id="current-model">{{ initial_model or '-' }}</span></div>
       <label class="small" for="prompt-text">提示词（保存后应用于新任务）</label>
-      <textarea id="prompt-text" style="min-height:90px;resize:vertical;padding:8px;border-radius:8px;border:1px solid var(--border);font-size:13px;"></textarea>
+      <textarea id="prompt-text" style="min-height:90px;resize:vertical;padding:8px;border-radius:8px;border:1px solid var(--border);font-size:13px;">{{ initial_prompt or '' }}</textarea>
       <div>
         <button class="upload-btn" id="prompt-save">保存提示词</button>
       </div>
@@ -207,9 +215,26 @@
         <div>
           <strong>拖拽</strong> 或 <strong>点击选择</strong> PPT/PPTX（可多选）
         </div>
-        <div class="tips">每个文件会按页排队 OCR，状态可恢复。中文保持 UTF-8。</div>
+        <div class="tips">上传后会出现在列表，需要点击“开始”才会处理。中文保持 UTF-8。</div>
+        <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;justify-content:center;margin-top:6px;">
+          <label class="small" style="display:flex;align-items:center;gap:6px;">
+            <input type="checkbox" id="do-ocr" checked>
+            执行 OCR → Markdown
+          </label>
+          <label class="small" style="display:flex;align-items:center;gap:6px;">
+            <input type="checkbox" id="do-watermark" checked>
+            生成水印 PDF
+          </label>
+        </div>
         <button class="upload-btn" id="pick">选择文件</button>
         <input type="file" id="file-input" class="file-input" multiple accept=".ppt,.pptx">
+      </div>
+    </section>
+    <section class="card" style="display:flex;gap:16px;flex-wrap:wrap;">
+      <div style="min-width:240px;flex:1;">
+        <div class="small">水印配置</div>
+        <div class="tips" style="margin-top:6px;">输入水印文本并点击生成。PDF 由水印图片合并，无法复制文字。</div>
+        <input id="wm-text" style="margin-top:10px;width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:rgba(255,255,255,0.04);color:var(--text);" placeholder="示例：乾颐堂 · CONFIDENTIAL">
       </div>
     </section>
 
@@ -254,6 +279,9 @@
     const modelSpan = document.getElementById('current-model');
     const promptTextarea = document.getElementById('prompt-text');
     const promptSaveBtn = document.getElementById('prompt-save');
+    const doOcr = document.getElementById('do-ocr');
+    const doWatermark = document.getElementById('do-watermark');
+    const wmText = document.getElementById('wm-text');
     let logSource = null;
     let currentLogJob = null;
 
@@ -284,11 +312,25 @@
         alert('保存失败: ' + err);
       }
     };
+    wmGenerate.onclick = () => {
+      if (!currentLogJob) { alert('请先点击某个任务的“日志”以选中任务'); return; }
+      const text = wmText.value || '';
+      fetch(`/api/job/${currentLogJob}/watermark`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text })
+      }).then(res => {
+        if (!res.ok) return res.text().then(t => { throw new Error(t); });
+        alert('已提交水印生成任务，请稍后点击“水印PDF”下载');
+      }).catch(err => alert('提交失败：' + err));
+    };
 
     async function handleFiles(fileList) {
       if (!fileList || fileList.length === 0) return;
       const form = new FormData();
       Array.from(fileList).forEach(f => form.append('files', f));
+       form.append('do_ocr', doOcr.checked ? 'true' : 'false');
+       form.append('do_watermark', doWatermark.checked ? 'true' : 'false');
       pickBtn.disabled = true;
       pickBtn.textContent = '上传中...';
       try {
@@ -318,6 +360,13 @@
         const actions = [];
         actions.push(`<a class="link-btn" href="/api/result/${item.id}/md" target="_blank">MD</a>`);
         actions.push(`<a class="link-btn" href="javascript:void(0)" data-log="${item.id}">日志</a>`);
+        actions.push(`<a class="link-btn" href="/api/result/${item.id}/watermark" target="_blank">水印PDF</a>`);
+        const taskChips = [];
+        if (item.do_ocr) taskChips.push('<span class="chip">OCR</span>');
+        if (item.do_watermark) taskChips.push(`<span class="chip">水印(${item.watermark_status || '-'})</span>`);
+        if (item.status === 'pending' && item.total_pages === 0) {
+          actions.unshift(`<button class="pill-btn accent" data-start="${item.id}" data-watermark="${item.do_watermark}">开始</button>`);
+        }
         if (['running','pending','converting'].includes(item.status)) {
           actions.push(`<button class="pill-btn" data-pause="${item.id}">暂停</button>`);
           actions.push(`<button class="pill-btn danger" data-stop="${item.id}">停止</button>`);
@@ -327,7 +376,7 @@
         }
         actions.push(`<button class="pill-btn danger" data-delete="${item.id}">删除</button>`);
         tr.innerHTML = `
-          <td>${item.filename}</td>
+          <td>${item.filename}<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">${taskChips.join('')}</div></td>
           <td><span class="status ${item.status}">${item.status}</span></td>
           <td>
             <div class="progress"><div class="bar" style="width:${item.total_pages ? Math.round((item.completed_pages / item.total_pages) * 100) : 0}%"></div></div>
@@ -346,6 +395,10 @@
       document.querySelectorAll('[data-resume]').forEach(el => el.onclick = () => jobAction(el.dataset.resume, 'resume'));
       document.querySelectorAll('[data-stop]').forEach(el => el.onclick = () => jobAction(el.dataset.stop, 'stop'));
       document.querySelectorAll('[data-delete]').forEach(el => el.onclick = () => jobAction(el.dataset.delete, 'delete'));
+      document.querySelectorAll('[data-start]').forEach(el => el.onclick = () => startJob(el.dataset.start, el.dataset.watermark === 'true'));
+      document.querySelectorAll('[data-log]').forEach(el => {
+        el.onclick = () => startLogStream(el.dataset.log, items.find(it => it.id === el.dataset.log));
+      });
     }
 
     async function pingJobs(jobIds) {
@@ -366,12 +419,25 @@
 
     loadJobs();
     loadConfig();
+    // 若接口未返回，先用模板预置值填充
+    const bodyEl = document.body;
+    const initialModel = bodyEl.dataset.initialModel || '';
+    const initialPrompt = bodyEl.dataset.initialPrompt || '';
+    if (!modelSpan.textContent || modelSpan.textContent === '-') modelSpan.textContent = initialModel || '-';
+    if (!promptTextarea.value) promptTextarea.value = initialPrompt;
 
     async function loadConfig() {
-      const res = await fetch('/api/config');
-      const data = await res.json();
-      modelSpan.textContent = data.model || '-';
-      promptTextarea.value = data.prompt || '';
+      try {
+        const res = await fetch('/api/config');
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        modelSpan.textContent = data.model || initialModel || '-';
+        promptTextarea.value = data.prompt || initialPrompt || '';
+      } catch (err) {
+        if (!modelSpan.textContent) modelSpan.textContent = initialModel || '加载失败';
+        if (!promptTextarea.value) promptTextarea.value = initialPrompt;
+        console.error('加载配置失败', err);
+      }
     }
 
     function startLogStream(jobId, jobObj) {
@@ -405,6 +471,31 @@
         loadJobs();
       } catch (err) {
         alert(`操作失败: ${err}`);
+      }
+    }
+
+    async function startJob(jobId, needWatermark) {
+      try {
+        // 以后台状态为准，避免前端标记不准确
+        const statusRes = await fetch(`/api/status/${jobId}`);
+        if (!statusRes.ok) throw new Error(await statusRes.text());
+        const status = await statusRes.json();
+        const realNeedWatermark = !!status.do_watermark;
+        const text = wmText.value || '';
+        if (realNeedWatermark && !text.trim()) {
+          alert('已选择生成水印 PDF，请先填写水印文本');
+          return;
+        }
+        const res = await fetch(`/api/job/${jobId}/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ watermark_text: realNeedWatermark ? (text || null) : null }),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        loadJobs();
+        pingJobs([jobId]);
+      } catch (err) {
+        alert('开始任务失败：' + err);
       }
     }
   </script>

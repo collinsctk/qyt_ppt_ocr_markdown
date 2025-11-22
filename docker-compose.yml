@@ -9,6 +9,7 @@ services:
       - .env
     volumes:
       - data:/data
+      - ./fonts:/data/fonts
     ports:
       - "8000:8000"
     depends_on:
@@ -25,6 +26,7 @@ services:
       - .env
     volumes:
       - data:/data
+      - ./fonts:/data/fonts
     depends_on:
       - redis
     extra_hosts:

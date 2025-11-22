@@ -4,7 +4,7 @@ import uuid
 from pathlib import Path
 from typing import List
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,7 +15,8 @@ from starlette.responses import StreamingResponse
 from sqlmodel import Session, select
 
 from config import settings
-from db import get_session, init_db
+from db import get_session, init_db, ensure_job_columns
+from font_bootstrap import ensure_fonts
 from models import Job, JobStatus, Slide, SlideStatus
 from utils import append_log, get_prompt_text, set_prompt_text, stream_md5
 from worker_app import (
@@ -24,6 +25,7 @@ from worker_app import (
     convert_ppt,
     enqueue_pending,
     reset_stale_to_pending,
+    watermark_job,
 )
 
 app = FastAPI(title="PPT OCR to Markdown", version="0.1.0")
@@ -42,13 +44,24 @@ app.mount("/static", StaticFiles(directory=str(Path(__file__).parent / "static")
 
 @app.on_event("startup")
 def on_startup():
+    ensure_fonts()
     init_db()
+    ensure_job_columns()
     reset_stale_to_pending()
 
 
 @app.get("/", response_class=HTMLResponse)
 async def root(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+    # 预置配置到模板，前端可直接读取，避免网络/缓存问题
+    return templates.TemplateResponse(
+        "index.html",
+        {
+            "request": request,
+            "initial_model": settings.ocr_model,
+            "initial_prompt": get_prompt_text(settings.data_root, settings.ocr_prompt),
+            "initial_watermark": settings.watermark_text,
+        },
+    )
 
 
 @app.get("/api/jobs")
@@ -64,6 +77,9 @@ def list_jobs(session: Session = Depends(get_session)):
                 "filename": job.filename,
                 "md5": job.md5,
                 "status": job.status.value,
+                "watermark_status": job.watermark_status,
+                "do_ocr": job.do_ocr,
+                "do_watermark": job.do_watermark,
                 "total_pages": job.total_pages,
                 "completed_pages": job.completed_pages,
                 "failed_pages": job.failed_pages,
@@ -83,12 +99,17 @@ def job_status(job_id: str, session: Session = Depends(get_session)):
         "filename": job.filename,
         "md5": job.md5,
         "status": job.status.value,
+        "watermark_status": job.watermark_status,
+        "do_ocr": job.do_ocr,
+        "do_watermark": job.do_watermark,
         "total_pages": job.total_pages,
         "completed_pages": job.completed_pages,
         "failed_pages": job.failed_pages,
         "error": job.error,
         "result_md": job.result_md_path,
         "result_json": job.result_json_path,
+        "watermark_pdf": job.watermark_pdf_path,
+        "watermark_error": job.watermark_error,
     }
 
 
@@ -104,10 +125,15 @@ def job_result(job_id: str, session: Session = Depends(get_session)):
             "filename": job.filename,
             "md5": job.md5,
             "status": job.status.value,
+            "watermark_status": job.watermark_status,
+            "do_ocr": job.do_ocr,
+            "do_watermark": job.do_watermark,
             "total_pages": job.total_pages,
             "completed_pages": job.completed_pages,
             "failed_pages": job.failed_pages,
             "error": job.error,
+            "watermark_pdf": job.watermark_pdf_path,
+            "watermark_error": job.watermark_error,
         },
         "slides": [
             {
@@ -223,8 +249,68 @@ def download_md(job_id: str, session: Session = Depends(get_session)):
     )
 
 
+class WatermarkReq(BaseModel):
+    text: str | None = None
+
+
+@app.post("/api/job/{job_id}/watermark")
+def generate_watermark_pdf(job_id: str, body: WatermarkReq, session: Session = Depends(get_session)):
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    job.watermark_status = "running"
+    session.add(job)
+    session.commit()
+    watermark_job.delay(job.id, body.text)
+    append_log(job.id, f"收到水印生成请求: {body.text or settings.watermark_text}", settings.data_root)
+    return {"ok": True, "watermark_pdf": job.watermark_pdf_path}
+
+
+@app.get("/api/result/{job_id}/watermark")
+def download_watermark_pdf(job_id: str, session: Session = Depends(get_session)):
+    job = session.get(Job, job_id)
+    if not job or not job.watermark_pdf_path:
+        raise HTTPException(status_code=404, detail="watermark pdf not found")
+    return FileResponse(
+        path=job.watermark_pdf_path,
+        media_type="application/pdf",
+        filename=f"{Path(job.watermark_pdf_path).name}",
+    )
+
+
+class StartReq(BaseModel):
+    watermark_text: str | None = None
+
+
+@app.post("/api/job/{job_id}/start")
+def start_job(job_id: str, body: StartReq, session: Session = Depends(get_session)):
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    if job.total_pages > 0 or job.status in {JobStatus.converting, JobStatus.running}:
+        return {"ok": True, "message": "job already started"}
+
+    # 水印文本校验
+    wm_text = body.watermark_text or job.watermark_text or settings.watermark_text
+    if job.do_watermark and (not wm_text or not wm_text.strip()):
+        raise HTTPException(status_code=400, detail="水印文本不能为空")
+    job.watermark_text = wm_text
+    session.add(job)
+    session.commit()
+
+    convert_ppt.delay(job.id)
+    append_log(job.id, f"用户触发开始，水印文本: {wm_text if job.do_watermark else '未启用水印'}", settings.data_root)
+    return {"ok": True}
+
+
 @app.post("/api/upload")
-async def upload(files: List[UploadFile] = File(...), session: Session = Depends(get_session)):
+async def upload(
+    files: List[UploadFile] = File(...),
+    do_ocr: bool = Form(True),
+    do_watermark: bool = Form(True),
+    watermark_text: str | None = Form(None),
+    session: Session = Depends(get_session),
+):
     if not files:
         raise HTTPException(status_code=400, detail="no files provided")
 
@@ -260,15 +346,16 @@ async def upload(files: List[UploadFile] = File(...), session: Session = Depends
             id=job_id,
             filename=upload_file.filename,
             md5=md5,
+            do_ocr=do_ocr,
+            do_watermark=do_watermark,
+            watermark_text=watermark_text,
             status=JobStatus.pending,
             upload_path=str(target_path),
         )
         session.add(job)
         session.commit()
-        append_log(job.id, f"接收文件完成，大小约 {target_path.stat().st_size} 字节，开始转换", settings.data_root)
+        append_log(job.id, f"接收文件完成，大小约 {target_path.stat().st_size} 字节，待开始", settings.data_root)
         jobs_created.append({"job_id": job.id, "filename": job.filename, "md5": job.md5, "status": job.status.value, "cached": False})
-
-        convert_ppt.delay(job.id)
 
     return {"jobs": jobs_created}
 
@@ -287,6 +374,7 @@ def get_config():
     return {
         "model": settings.ocr_model,
         "prompt": get_prompt_text(settings.data_root, settings.ocr_prompt),
+        "watermark_text_default": settings.watermark_text,
     }
 
 
